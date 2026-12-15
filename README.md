@@ -17,6 +17,7 @@ and yt-dlp's argv. Both were the same missing abstraction: nothing owned the que
 | `link` | `WorkRef`, parsing, the single `canonical_url` producer | nothing |
 | `platforms/bilibili` | request descriptions (`view`, `playurl`, visitor cookies, danmaku/subtitles), payload parsers | performing requests, cookie storage |
 | `platforms/youtube` | identity only | fetching (yt-dlp) |
+| `platforms/x` | ordered status requests (FxTwitter → VxTwitter), payload parsers, video selection | performing requests, delivery |
 | `select` | choosing streams from parsed candidates by `Policy` | nothing |
 | `naming` | deterministic, filesystem-safe filenames | writing them |
 | `chain` | ordered engines, completeness check, attempt log | the engines themselves |
