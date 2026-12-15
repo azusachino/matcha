@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from . import bilibili, youtube
+from . import bilibili, x, youtube
 from .base import PlatformSpec
+
+__all__ = ["REGISTRY", "PlatformSpec", "bilibili", "find", "names", "spec_for", "x", "youtube"]
 
 REGISTRY: tuple[PlatformSpec, ...] = (
     bilibili.SPEC,

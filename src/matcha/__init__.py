@@ -11,7 +11,7 @@ from .deliver import decide
 from .errors import ApiError, MatchaError, NeedsExpansionError, PolicyError
 from .link import cache_key, canonical_url, normalize_text, parse, strip_tracking, with_expanded
 from .naming import extension_for, filename_for, slugify
-from .platforms import bilibili, youtube
+from .platforms import bilibili, x, youtube
 from .select import codec_family, max_height, select_audio, select_video
 from .types import (
     RESERVED_TRACK_KINDS,
@@ -38,7 +38,7 @@ from .types import (
     WorkRef,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "RESERVED_TRACK_KINDS",
@@ -83,5 +83,6 @@ __all__ = [
     "slugify",
     "strip_tracking",
     "with_expanded",
+    "x",
     "youtube",
 ]
