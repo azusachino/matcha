@@ -22,10 +22,9 @@ from ..types import Request
 
 FXTWITTER_API_BASE = "https://api.fxtwitter.com"
 VXTWITTER_API_BASE = "https://api.vxtwitter.com"
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
+# api.vxtwitter.com answers spoofed browser user agents with a Cloudflare challenge
+# (HTTP 403, ``cf-mitigated: challenge``); an honest non-browser agent gets HTTP 200.
+USER_AGENT = "matcha/0.5 (+https://github.com/azusachino/matcha)"
 MAX_VIDEO_DIMENSION = 1280
 
 _VIDEO_DIMENSIONS_RE = re.compile(r"/(?P<width>\d+)x(?P<height>\d+)(?:/|$)")
@@ -69,6 +68,19 @@ class XVideoSelection:
 
 
 @dataclass(frozen=True, slots=True)
+class XArticleMedia:
+    """Media extracted from an X Article payload.
+
+    ``cover_url`` is the article cover image (``None`` when the article has none);
+    ``media`` lists the article's inline media in document order, deduplicated and
+    excluding the cover.
+    """
+
+    cover_url: str | None = None
+    media: tuple[XMedia, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class XPost:
     """What an X status provider published.
 
@@ -87,34 +99,45 @@ class XPost:
     article: Mapping[str, Any] | None = None
 
 
-def default_headers() -> dict[str, str]:
-    """Headers accepted by FxTwitter and VxTwitter without triggering a browser challenge."""
-    return {"User-Agent": USER_AGENT}
+def default_headers(user_agent: str | None = None) -> dict[str, str]:
+    """Headers for one X provider request; an honest agent avoids Cloudflare challenges."""
+    return {"User-Agent": USER_AGENT if user_agent is None else user_agent}
 
 
-def fxtwitter_request(username: str, tweet_id: str) -> Request:
+def http_failure_detail(status_code: int, headers: Mapping[str, str] | None = None) -> str:
+    """Describe an HTTP failure, surfacing a Cloudflare ``cf-mitigated`` header when present."""
+    if headers:
+        for name, value in headers.items():
+            if name.lower() == "cf-mitigated" and _non_empty_str(value):
+                return f"HTTP {status_code} (cloudflare {value})"
+    return f"HTTP {status_code}"
+
+
+def fxtwitter_request(username: str, tweet_id: str, *, user_agent: str | None = None) -> Request:
     """Describe the primary FxTwitter status API request."""
     return Request(
         "GET",
         f"{FXTWITTER_API_BASE}/{username}/status/{tweet_id}",
-        headers=default_headers(),
+        headers=default_headers(user_agent),
     )
 
 
-def vxtwitter_request(username: str, tweet_id: str) -> Request:
+def vxtwitter_request(username: str, tweet_id: str, *, user_agent: str | None = None) -> Request:
     """Describe the fallback VxTwitter status API request."""
     return Request(
         "GET",
         f"{VXTWITTER_API_BASE}/{username}/status/{tweet_id}",
-        headers=default_headers(),
+        headers=default_headers(user_agent),
     )
 
 
-def status_requests(username: str, tweet_id: str) -> tuple[tuple[Provider, Request], ...]:
+def status_requests(
+    username: str, tweet_id: str, *, user_agent: str | None = None
+) -> tuple[tuple[Provider, Request], ...]:
     """Ordered provider requests for resolving one X status."""
     return (
-        ("fxtwitter", fxtwitter_request(username, tweet_id)),
-        ("vxtwitter", vxtwitter_request(username, tweet_id)),
+        ("fxtwitter", fxtwitter_request(username, tweet_id, user_agent=user_agent)),
+        ("vxtwitter", vxtwitter_request(username, tweet_id, user_agent=user_agent)),
     )
 
 
@@ -334,6 +357,87 @@ def parse_status(provider: str, body: Mapping[str, Any]) -> XPost:
     if provider == "vxtwitter":
         return parse_vxtwitter(body)
     raise ValueError(f"Unsupported X status provider: {provider!r}")
+
+
+def _article_variants(media_info: Mapping[str, Any]) -> list[Any]:
+    """Variant entries from ``media_info.variants`` or ``media_info.video_info.variants``."""
+    variants = media_info.get("variants")
+    if isinstance(variants, list) and variants:
+        return variants
+    video_info = media_info.get("video_info")
+    if isinstance(video_info, Mapping):
+        variants = video_info.get("variants")
+        if isinstance(variants, list):
+            return variants
+    return []
+
+
+def _best_variant_url(media_info: Mapping[str, Any]) -> str | None:
+    """Highest-bitrate non-HLS variant URL, or ``None`` when no variant qualifies."""
+    best_url: str | None = None
+    best_bitrate = 0
+    for entry in _article_variants(media_info):
+        if not isinstance(entry, Mapping):
+            continue
+        url = _non_empty_str(entry.get("url"))
+        if url is None or ".m3u8" in url.lower():
+            continue
+        bitrate = _non_negative_int(entry.get("bitrate"))
+        if bitrate is None:
+            bitrate = _non_negative_int(entry.get("bit_rate"))
+        if bitrate is None:
+            bitrate = 0
+        if best_url is None or bitrate > best_bitrate:
+            best_url, best_bitrate = url, bitrate
+    return best_url
+
+
+def extract_article_media(article: Mapping[str, Any] | None) -> XArticleMedia:
+    """Extract an X Article's cover and inline media in document order.
+
+    Cover URL comes from ``cover_media.media_info.original_img_url``; inline media walks
+    ``media_entities`` in document order, deduplicates URLs and excludes the cover.
+    """
+    if not isinstance(article, Mapping):
+        return XArticleMedia()
+
+    cover_url: str | None = None
+    cover_media = article.get("cover_media")
+    if isinstance(cover_media, Mapping):
+        cover_info = cover_media.get("media_info")
+        if isinstance(cover_info, Mapping):
+            cover_url = _non_empty_str(cover_info.get("original_img_url"))
+
+    media: list[XMedia] = []
+    seen: set[str] = {cover_url} if cover_url else set()
+    entities = article.get("media_entities")
+    if isinstance(entities, list):
+        for entity in entities:
+            if not isinstance(entity, Mapping):
+                continue
+            media_info = entity.get("media_info")
+            if not isinstance(media_info, Mapping):
+                continue
+            kind_raw = str(entity.get("type") or "").lower()
+            if kind_raw == "apiimage":
+                kind: MediaKind = "photo"
+                url = _non_empty_str(media_info.get("original_img_url"))
+            elif kind_raw in {"apigif", "animated_gif", "gif"}:
+                kind = "gif"
+                url = _best_variant_url(media_info)
+            else:
+                kind = "video"
+                url = _best_variant_url(media_info)
+            if url is None:
+                fallback = _non_empty_str(media_info.get("url"))
+                if fallback is not None and ".m3u8" not in fallback.lower():
+                    url = fallback
+            if url is None or url in seen:
+                continue
+            seen.add(url)
+            media.append(XMedia(kind=kind, url=url))
+
+    return XArticleMedia(cover_url=cover_url, media=tuple(media))
 
 
 def best_mp4_url(media: XMedia) -> str:
